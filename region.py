@@ -1,0 +1,138 @@
+"""Where an edit is going, read from the model's early prediction, and the paste-back
+(feather, tone match). (1, C, H, W) tensors in 0..1; torch only, no ComfyUI imports."""
+import math
+
+import torch
+import torch.nn.functional as F
+
+# All px at 1 megapixel; a larger frame finds its region on a downscaled copy.
+REGION_SIGMA, REGION_FLOOR, REGION_MULTIPLE, REGION_SEED, REGION_SPECK = 6, 20, 2.5, 41, 5
+STRONG_FLOOR, STRONG_MULTIPLE, REGION_STRONG_SEED = 50, 8, 15
+BOX_PAD, BOX_GRID, BOX_MIN_SIDE, FEATHER = 96, 16, 256, 32
+GLOBAL_FRACTION = 0.7
+
+
+def gaussian(x, sigma):
+    radius = max(1, int(math.ceil(3 * sigma)))
+    k = torch.arange(-radius, radius + 1, device=x.device, dtype=torch.float32)
+    k = torch.exp(-(k ** 2) / (2 * sigma * sigma))
+    k = (k / k.sum()).to(x.dtype)
+    channels = x.shape[1]
+    x = F.conv2d(F.pad(x, (radius, radius, 0, 0), mode="replicate"), k.view(1, 1, 1, -1).repeat(channels, 1, 1, 1),
+                 groups=channels)
+    return F.conv2d(F.pad(x, (0, 0, radius, radius), mode="replicate"), k.view(1, 1, -1, 1).repeat(channels, 1, 1, 1),
+                    groups=channels)
+
+
+def dilate(mask, size):
+    return F.max_pool2d(mask, size, stride=1, padding=size // 2)
+
+
+def opened(mask, size):
+    return dilate(-F.max_pool2d(-mask, size, stride=1, padding=size // 2), size)
+
+
+def attached(seeds, allowed):
+    """Everything in `allowed` connected to a seed, worked out at quarter size."""
+    height, width = allowed.shape[-2:]
+    small = (max(1, height // 4), max(1, width // 4))
+    allowed_small = (F.interpolate(allowed, size=small, mode="bilinear", antialias=True) > 100 / 255).float()
+    current = (F.interpolate(seeds, size=small, mode="bilinear", antialias=True) > 100 / 255).float() * allowed_small
+    for _ in range(600):
+        wider = dilate(current, 3) * allowed_small
+        if torch.equal(wider, current):
+            break
+        current = wider
+    return F.interpolate(current, size=(height, width), mode="nearest") > 0.5
+
+
+def changed(image, source):
+    """The region an early prediction has moved away from the source."""
+    level = (gaussian(image, REGION_SIGMA) - gaussian(source, REGION_SIGMA)).abs().mean(1, keepdim=True) * 255
+    if float((level >= REGION_FLOOR).float().mean()) > 0.5:
+        return torch.ones_like(level, dtype=torch.bool)
+    median = float(level.median())
+    over = (level >= max(REGION_FLOOR, REGION_MULTIPLE * median)).float()
+    seeds = opened(over, REGION_SEED)
+    strong = (level >= max(STRONG_FLOOR, STRONG_MULTIPLE * median)).float()
+    seeds = torch.maximum(seeds, opened(strong, REGION_STRONG_SEED))
+    return attached(seeds, torch.maximum(opened(over, REGION_SPECK), seeds))
+
+
+def box_of(core):
+    ys, xs = torch.nonzero(core[0, 0], as_tuple=True)
+    if not len(xs):
+        return None
+    height, width = core.shape[-2:]
+
+    def span(low, high, limit):
+        low, high = low - BOX_PAD, high + 1 + BOX_PAD
+        short = BOX_MIN_SIDE - (high - low)
+        if short > 0:
+            low, high = low - short // 2, high + (short + 1) // 2
+        return int(max(0, low // BOX_GRID * BOX_GRID)), int(min(limit, -(-high // BOX_GRID) * BOX_GRID))
+
+    x0, x1 = span(int(xs.min()), int(xs.max()), width)
+    y0, y1 = span(int(ys.min()), int(ys.max()), height)
+    return [x0, y0, x1, y1]
+
+
+def region_scale(height, width):
+    return max(1, round(math.sqrt(height * width / (1024 * 1024))))
+
+
+def find_region(prediction, source):
+    """Region and box at full size, found on a copy of about 1 megapixel."""
+    height, width = source.shape[-2:]
+    scale = region_scale(height, width)
+    if scale > 1:
+        size = (height // scale, width // scale)
+        prediction = F.interpolate(prediction, size=size, mode="bicubic", antialias=True).clamp(0, 1)
+        source = F.interpolate(source, size=size, mode="bicubic", antialias=True).clamp(0, 1)
+    core = changed(prediction, source)
+    box = box_of(core)
+    if scale > 1:
+        core = F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5
+        if box:
+            box = [box[0] * scale, box[1] * scale, min(width, box[2] * scale), min(height, box[3] * scale)]
+    return core, box, scale
+
+
+def box_fraction(box, height, width):
+    return 0.0 if box is None else (box[2] - box[0]) * (box[3] - box[1]) / (width * height)
+
+
+def edited(crop, source_crop, scale):
+    """What the finished crop changed, read the way find_region reads the early prediction."""
+    height, width = crop.shape[-2:]
+    if scale > 1:
+        size = (height // scale, width // scale)
+        crop = F.interpolate(crop, size=size, mode="bicubic", antialias=True).clamp(0, 1)
+        source_crop = F.interpolate(source_crop, size=size, mode="bicubic", antialias=True).clamp(0, 1)
+    core = changed(crop, source_crop)
+    return F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5 if scale > 1 else core
+
+
+def tone_matched(crop, source_crop, core_crop, scale):
+    """The crop shifted by its median drift from the source, per channel, measured where
+    the edit left the picture alone. A single offset: the edit's light legitimately changes
+    around what it adds (shadows, bounce), and a spatial correction smears that across it.
+    The early region can miss part of what the finished crop drew, so that counts as edited too."""
+    core_crop = core_crop | edited(crop, source_crop, scale)
+    kept = ~(gaussian(core_crop.float() * 255, 12 * scale) > 8)[0, 0]
+    if float(kept.float().mean()) < 0.05:
+        return crop
+    drift = (crop - source_crop).clamp(-60 / 255, 60 / 255)[0][:, kept].median(dim=1).values
+    return crop - drift.view(1, -1, 1, 1)
+
+
+def feather(box, height, width, scale, device=None):
+    """1 inside the box, fading over its outer FEATHER px; an edge on the picture's
+    own edge does not fade."""
+    span = FEATHER * scale
+    inset = span // 2
+    x0, y0, x1, y1 = box
+    window = torch.zeros(1, 1, height, width, device=device)
+    window[..., y0 + inset if y0 > 0 else 0:y1 - inset if y1 < height else height,
+           x0 + inset if x0 > 0 else 0:x1 - inset if x1 < width else width] = 1
+    return gaussian(window, span / 5)
