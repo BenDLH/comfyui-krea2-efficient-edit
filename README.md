@@ -8,6 +8,8 @@ The result is pasted back into your source, so every pixel outside the edited bo
 Built on [comfyui-krea2edit](https://github.com/lbouaraba/comfyui-krea2edit) by Conrad Locke,
 which it needs installed.
 
+https://github.com/user-attachments/assets/4080cfcc-536c-4def-80f3-e3ccf98a5578
+
 ## How it works
 
 1. **Whole frame, first steps.** The edit starts as normal: the source goes in as reference
