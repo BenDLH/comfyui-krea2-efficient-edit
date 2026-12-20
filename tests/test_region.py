@@ -57,6 +57,15 @@ def test_large_frame_is_read_at_one_megapixel():
     assert box[0] <= 800 and box[2] >= 1040 and box[2] <= 2048
 
 
+def test_box_reaches_the_edge_of_a_frame_the_scale_does_not_divide():
+    height, width = 2400, 3208  # read at a third; 3208 is not a multiple of 3
+    source = scene(height, width)
+    _, box, scale = region.find_region(with_square(source, height - 300, width - 300, 300), source)
+    assert scale == 3
+    assert box[2] == width and box[3] == height
+    assert all(edge % 8 == 0 for edge in box)
+
+
 def test_feather_is_solid_inside_and_open_at_the_picture_edge():
     alpha = region.feather([0, 256, 512, 768], 768, 1024, 1)
     assert alpha[0, 0, 500, 2] > 0.99
@@ -73,6 +82,16 @@ def test_tone_match_removes_drift_outside_the_edit():
     matched = region.tone_matched(crop, source, core, 1)
     assert (matched - source)[:, :, 600:700, 800:900].abs().mean() < 0.01
     assert (matched - source)[:, :, 230:270, 230:270].abs().mean() > 0.2
+
+
+def test_tone_match_with_an_edit_filling_most_of_the_crop():
+    source = scene(800, 800)
+    crop = with_square(source, 100, 100, 600) + 0.04
+    core = torch.zeros(1, 1, 800, 800, dtype=torch.bool)
+    core[:, :, 100:700, 100:700] = True
+    matched = region.tone_matched(crop, source, core, 1)
+    assert (matched - source)[:, :, :40, :].abs().mean() < 0.01
+    assert (matched - source)[:, :, 300:500, 300:500].abs().mean() > 0.2
 
 
 def test_shadow_beside_the_edit_does_not_tint_it():

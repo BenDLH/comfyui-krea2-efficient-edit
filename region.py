@@ -46,12 +46,19 @@ def attached(seeds, allowed):
     return F.interpolate(current, size=(height, width), mode="nearest") > 0.5
 
 
-def changed(image, source):
-    """The region an early prediction has moved away from the source."""
+def changed(image, source, background=None):
+    """The region an early prediction has moved away from the source.
+
+    On a whole frame the threshold is set against the frame's median change, and a frame more than
+    half changed is all region. A crop is mostly edit by design, so with `background` (where the
+    picture is known to be left alone) the threshold is set against the change there instead."""
     level = (gaussian(image, REGION_SIGMA) - gaussian(source, REGION_SIGMA)).abs().mean(1, keepdim=True) * 255
-    if float((level >= REGION_FLOOR).float().mean()) > 0.5:
-        return torch.ones_like(level, dtype=torch.bool)
-    median = float(level.median())
+    if background is None:
+        if float((level >= REGION_FLOOR).float().mean()) > 0.5:
+            return torch.ones_like(level, dtype=torch.bool)
+        median = float(level.median())
+    else:
+        median = float(level[background].median()) if bool(background.any()) else 0.0
     over = (level >= max(REGION_FLOOR, REGION_MULTIPLE * median)).float()
     seeds = opened(over, REGION_SEED)
     strong = (level >= max(STRONG_FLOOR, STRONG_MULTIPLE * median)).float()
@@ -92,9 +99,14 @@ def find_region(prediction, source):
     core = changed(prediction, source)
     box = box_of(core)
     if scale > 1:
+        small_height, small_width = core.shape[-2:]
         core = F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5
         if box:
-            box = [box[0] * scale, box[1] * scale, min(width, box[2] * scale), min(height, box[3] * scale)]
+            # An edge on the small copy's own edge is the frame's edge. Scaled up, it can fall a few px
+            # short of it (the frame need not divide by the scale) and off the 8 px latent grid.
+            x0, y0, x1, y1 = box
+            box = [x0 * scale, y0 * scale, width if x1 == small_width else x1 * scale,
+                   height if y1 == small_height else y1 * scale]
     return core, box, scale
 
 
@@ -102,14 +114,16 @@ def box_fraction(box, height, width):
     return 0.0 if box is None else (box[2] - box[0]) * (box[3] - box[1]) / (width * height)
 
 
-def edited(crop, source_crop, scale):
-    """What the finished crop changed, read the way find_region reads the early prediction."""
+def edited(crop, source_crop, scale, background):
+    """What the finished crop changed, read the way find_region reads the early prediction, with
+    the threshold set where `background` says the edit left the picture alone."""
     height, width = crop.shape[-2:]
     if scale > 1:
         size = (height // scale, width // scale)
         crop = F.interpolate(crop, size=size, mode="bicubic", antialias=True).clamp(0, 1)
         source_crop = F.interpolate(source_crop, size=size, mode="bicubic", antialias=True).clamp(0, 1)
-    core = changed(crop, source_crop)
+        background = F.interpolate(background.float(), size=size, mode="area") > 0.99
+    core = changed(crop, source_crop, background)
     return F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5 if scale > 1 else core
 
 
@@ -133,7 +147,7 @@ def tone_matched(crop, source_crop, core_crop, scale, open_sides=(True, True, Tr
     without a step; that correction fades out BOX_PAD px in, before it reaches what the edit drew.
     A correction spread over the whole crop smears the edit's own light (shadows, bounce) across it.
     The early region can miss part of what the finished crop drew, so that counts as edited too."""
-    core_crop = core_crop | edited(crop, source_crop, scale)
+    core_crop = core_crop | edited(crop, source_crop, scale, ~core_crop)
     kept = ~(gaussian(core_crop.float() * 255, 12 * scale) > 8)
     if float(kept.float().mean()) < 0.05:
         return crop
