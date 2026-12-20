@@ -165,7 +165,8 @@ class Run:
                              self.ref_boost, self.ref_boost_a)
         result = self.sample(patched, crop_latent, first_steps, None, False)
         crop = as_chw(decode(self.vae, result), device).clamp(0, 1)
-        crop = tone_matched(crop, source[..., y0:y1, x0:x1], core[..., y0:y1, x0:x1].to(device), scale)
+        open_sides = (x0 > 0, y0 > 0, x1 < self.width, y1 < self.height)
+        crop = tone_matched(crop, source[..., y0:y1, x0:x1], core[..., y0:y1, x0:x1].to(device), scale, open_sides)
         pasted = source.clone()
         pasted[..., y0:y1, x0:x1] = crop
         alpha = feather(box, self.height, self.width, scale, device)

@@ -113,17 +113,42 @@ def edited(crop, source_crop, scale):
     return F.interpolate(core.float(), size=(height, width), mode="nearest") > 0.5 if scale > 1 else core
 
 
-def tone_matched(crop, source_crop, core_crop, scale):
-    """The crop shifted by its median drift from the source, per channel, measured where
-    the edit left the picture alone. A single offset: the edit's light legitimately changes
-    around what it adds (shadows, bounce), and a spatial correction smears that across it.
+def border_ramp(height, width, open_sides, reach, device=None):
+    """1 on each open side of the crop (left, top, right, bottom), falling to 0 at `reach` px in."""
+    left, top, right, bottom = open_sides
+    xs = torch.arange(width, device=device, dtype=torch.float32).view(1, -1)
+    ys = torch.arange(height, device=device, dtype=torch.float32).view(-1, 1)
+    distance = torch.full((height, width), float("inf"), device=device)
+    for is_open, d in ((left, xs), (right, width - 1 - xs), (top, ys), (bottom, height - 1 - ys)):
+        if is_open:
+            distance = torch.minimum(distance, d.expand(height, width))
+    ramp = (1 - distance / reach).clamp(0, 1)
+    return (0.5 - 0.5 * torch.cos(math.pi * ramp)).view(1, 1, height, width)
+
+
+def tone_matched(crop, source_crop, core_crop, scale, open_sides=(True, True, True, True)):
+    """The crop brought back to the source's tone, measured where the edit left the picture alone.
+    First one median offset per channel for the whole crop. Then, near the sides that are pasted
+    into the source, the local drift that is left, so a flat area (sky, a wall) meets the source
+    without a step; that correction fades out BOX_PAD px in, before it reaches what the edit drew.
+    A correction spread over the whole crop smears the edit's own light (shadows, bounce) across it.
     The early region can miss part of what the finished crop drew, so that counts as edited too."""
     core_crop = core_crop | edited(crop, source_crop, scale)
-    kept = ~(gaussian(core_crop.float() * 255, 12 * scale) > 8)[0, 0]
+    kept = ~(gaussian(core_crop.float() * 255, 12 * scale) > 8)
     if float(kept.float().mean()) < 0.05:
         return crop
-    drift = (crop - source_crop).clamp(-60 / 255, 60 / 255)[0][:, kept].median(dim=1).values
-    return crop - drift.view(1, -1, 1, 1)
+    drift = (crop - source_crop).clamp(-60 / 255, 60 / 255)
+    offset = drift[0][:, kept[0, 0]].median(dim=1).values.view(1, -1, 1, 1)
+    crop = crop - offset
+    if not any(open_sides):
+        return crop
+    weight = kept.float()
+    sigma = 24 * scale
+    support = gaussian(weight, sigma)
+    local = gaussian((drift - offset) * weight, sigma) / support.clamp_min(1e-3)
+    confidence = (support / 0.3).clamp(0, 1)
+    ramp = border_ramp(*crop.shape[-2:], open_sides, BOX_PAD * scale, crop.device)
+    return crop - local * ramp * confidence
 
 
 def feather(box, height, width, scale, device=None):

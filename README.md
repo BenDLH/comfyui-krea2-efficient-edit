@@ -19,9 +19,11 @@ which it needs installed.
    model's 16 px token grid.
 3. **Finish on the crop.** The partly denoised latent is cut to the box. The edit is set up again
    on the cropped source, and the remaining steps run on that crop alone.
-4. **Paste back.** Finishing on a crop can shift its overall brightness by a few levels. The crop
-   is moved back by its median colour difference from the source, measured where the edit left
-   the picture alone, then pasted with a feathered border. There's no seam, and nothing outside the box changes.
+4. **Paste back.** Finishing on a crop can shift its colour by a few levels. The crop is moved
+   back by its median colour difference from the source, measured where the edit left the picture
+   alone. Near the sides that meet the source, the local difference left over is removed too,
+   fading out before it reaches the edit, so flat areas like sky meet the source without a step.
+   Then the crop is pasted with a feathered border. There's no seam, and nothing outside the box changes.
 
 If nothing changed, or the box would cover more than `max_crop` of the frame (a relight, a new
 background, two edits far apart), the remaining steps run on the whole frame. That costs only
@@ -48,6 +50,16 @@ Krea 2 Turbo fp8, 8 steps, cfg 1, euler / simple, RTX 4090, end to end per image
 | relight the whole scene | 1168x896 | 14.3 s | 14.5 s | falls back |
 
 The bigger the picture and the smaller the edit, the bigger the saving.
+
+Krea 2 Raw fp8, 30 steps, cfg 4, euler / simple (the region is read after step 8), one seed:
+
+| edit | size | plain edit | this node | speed-up |
+|---|---|---|---|---|
+| remove a saucer | 1168x896 | 102.6 s | 37.0 s | 2.8x |
+| mug colour | 1168x896 | 103.8 s | 39.7 s | 2.6x |
+| add glasses | 1168x896 | 102.6 s | 43.2 s | 2.4x |
+| hair colour and curls | 1168x896 | 102.8 s | 49.7 s | 2.1x |
+| person on a bench | 1168x896 | 154.0 s | 96.9 s | 1.6x |
 
 ## Install
 
@@ -87,8 +99,9 @@ KSampler + VAEDecode.
 
 ## Limits
 
-- Tested on Krea 2 Turbo at cfg 1: euler, euler_ancestral and dpmpp_2m with the simple
-  scheduler, euler with beta, and 8 and 12 steps. Krea 2 Raw and other samplers are untested.
+- Tested on Krea 2 Turbo at cfg 1 (euler, euler_ancestral and dpmpp_2m with the simple
+  scheduler, euler with beta, 8 and 12 steps) and on Krea 2 Raw at 30 steps, cfg 4, euler /
+  simple. Other samplers and settings are untested.
 - The beta scheduler's early steps are noisier, so it finds bigger boxes and saves less.
 - An ancestral sampler adds fresh noise each step, which can hide a very small edit at the
   early step; that edit then runs on the whole frame.
