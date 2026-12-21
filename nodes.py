@@ -14,6 +14,7 @@ import torch
 import comfy.model_management
 import comfy.sample
 import comfy.samplers
+import latent_preview
 
 from .region import GLOBAL_FRACTION, box_fraction, feather, find_region, tone_matched
 
@@ -100,10 +101,11 @@ class Krea2EfficientEdit:
         latent = comfy.sample.fix_empty_latent_channels(model, torch.zeros([1, 16, height // SPATIAL,
                                                                             width // SPATIAL]))
         whole = edit_patch(model, latent, source, image_b, vae, ref_boost, ref_boost_a)
+        progress = latent_preview.prepare_callback(model, steps * batch_size)
         images, masks = [], []
         for index in range(batch_size):
             run = Run(model, whole, positive, negative, vae, source, image_b, seed + index, steps, cfg, sampler_name,
-                      scheduler, ref_boost, ref_boost_a, latent)
+                      scheduler, ref_boost, ref_boost_a, latent, progress, index * steps, batch_size * steps)
             started = time.perf_counter()
             if mode == "whole frame" or steps < 2:
                 result, mask, record = run.whole_frame()
@@ -118,18 +120,22 @@ class Krea2EfficientEdit:
 
 class Run:
     def __init__(self, model, whole, positive, negative, vae, source, image_b, seed, steps, cfg, sampler_name,
-                 scheduler, ref_boost, ref_boost_a, latent):
+                 scheduler, ref_boost, ref_boost_a, latent, progress, steps_done, steps_total):
         self.model, self.whole, self.vae, self.source, self.image_b = model, whole, vae, source, image_b
         self.positive, self.negative, self.seed, self.steps, self.cfg = positive, negative, seed, steps, cfg
         self.sampler_name, self.scheduler = sampler_name, scheduler
         self.ref_boost, self.ref_boost_a, self.latent = ref_boost, ref_boost_a, latent
+        self.progress, self.steps_done, self.steps_total = progress, steps_done, steps_total
         self.height, self.width = source.shape[1:3]
 
     def sample(self, patched, latent, start, last, add_noise, capture=None):
-        callback = None
-        if capture is not None:
-            def callback(step, x0, x, total):
+        done = self.steps_done + (start or 0)
+
+        def callback(step, x0, x, total):
+            if capture is not None:
                 capture["x0"] = x0.detach().clone()
+            self.progress(done + step, x0, x, self.steps_total)
+
         noise = comfy.sample.prepare_noise(latent, self.seed) if add_noise else \
             comfy.sample.prepare_empty_noise(latent)
         return comfy.sample.sample(
