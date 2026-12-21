@@ -116,3 +116,5 @@ KSampler + VAEDecode.
 ## Licence
 
 Apache-2.0, the same as comfyui-krea2edit.
+
+Made while building Image Studio, for generating and editing on your own GPU. [Join the waitlist](https://image-studio-phi-nine.vercel.app/auth/login).
